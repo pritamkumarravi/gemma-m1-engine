@@ -42,6 +42,7 @@ public:
     // The drafter's guesses for what follows `last`.
     std::vector<int> draft(int last, int drafts);
     static constexpr int max_drafts = 7;
+    static constexpr int few = max_drafts + 1, chunks = 7;       // tokens per writing pass; CHUNKS in kernels.metal
 
     // The scores behind the last `next`, one per vocabulary entry, before squash().
     const float * scores() const { return reinterpret_cast<const float *>(logits.data); }
@@ -69,7 +70,7 @@ private:
     struct Kind {                        // sliding or global layers
         int head, window, slots;
         std::vector<double> freq;        // RoPE: how far each pair turns per position
-        gpu::Kernel norm_turn, norm_turn_store, attend, attend_many;
+        gpu::Kernel norm_turn, norm_turn_store, attend_many, attend_split, attend_join;
         gpu::Buffer turn;                // cosines and sines for the current tokens
     };
 
@@ -131,6 +132,7 @@ private:
     bool reading = false;                // this pass is for a prompt: only the caches matter
     bool alone = false;                  // these layers are for the prompt's last token only, moved to row 0
     gpu::Buffer last_where, last_turn[2];                         // its position and RoPE turns
+    gpu::Buffer attend_parts, attend_tops;                        // what each threadgroup of attend_split found
     std::unique_ptr<gpu::Pass> pass;     // the one being written
     std::unique_ptr<gpu::Pass> ahead, ahead_draft;                // written early, while the GPU was busy
     int ahead_rows = 0, ahead_drafts = 0;                         // and what they are for

@@ -77,17 +77,18 @@ Gemma::Gemma(const string & model, const string & kernels, int context, int batc
     source << f.rdbuf();
 
     // A sliding layer must keep the window, plus the new tokens written before the oldest of them reads.
-    kinds[0] = {int(number("attention.key_length")), context, context, {}, {}, {}, {}, {}, {}};
-    kinds[1] = {int(number("attention.key_length_swa")), window, keep_all ? context : std::min(context, window + batch), {}, {}, {}, {}, {}, {}};
+    kinds[0] = {int(number("attention.key_length")), context, context, {}, {}, {}, {}, {}, {}, {}};
+    kinds[1] = {int(number("attention.key_length_swa")), window, keep_all ? context : std::min(context, window + batch), {}, {}, {}, {}, {}, {}, {}};
     for (int s : {0, 1}) {
         auto & kind = kinds[s];
         kind.freq = frequencies(main, "", s, kind.head);
         const auto library = gpu::compile(source.str(), {{"R", 1}, {"H", kind.head}, {"D", d}, {"KV16", kv16}});
         kind.norm_turn = gpu::kernel(library, "norm_turn");
         kind.norm_turn_store = kv16 ? gpu::kernel(library, "norm_turn_store") : kind.norm_turn;
-        kind.attend = gpu::kernel(library, "attend");
         kind.attend_many = gpu::kernel(library, "attend_many");
-        need(std::min(kind.attend.max_threads, kind.attend_many.max_threads) >= 256, "attention does not fit this GPU");
+        kind.attend_split = gpu::kernel(library, "attend_split");
+        kind.attend_join = gpu::kernel(library, "attend_join");
+        need(std::min(kind.attend_split.max_threads, kind.attend_many.max_threads) >= 256, "attention does not fit this GPU");
         kind.turn = gpu::alloc(size_t(batch) * kind.head * 4);
     }
     for (int r = 1; r <= 3; ++r) {
@@ -122,6 +123,8 @@ Gemma::Gemma(const string & model, const string & kernels, int context, int batc
         keys.push_back(gpu::alloc(size));
         values.push_back(gpu::alloc(size));
     }
+    attend_parts = gpu::alloc(size_t(chunks) * few * heads * kinds[0].head * 4);
+    attend_tops = gpu::alloc(size_t(chunks) * few * heads * 8);
     last_where = gpu::alloc(4);
     for (int s : {0, 1}) last_turn[s] = gpu::alloc(kinds[s].head * 4);
     logits = gpu::alloc((max_drafts + 1) * vocabulary->size() * 4);
@@ -254,16 +257,25 @@ void Gemma::residual(const gpu::Kernel & kernel, const string & gain, const stri
 // What each query finds in the cache of layer `from`.
 void Gemma::attend(const Kind & kind, const gpu::Buffer & q, int from, const gpu::Buffer & out, uint32_t heads, int n,
                    const gpu::Buffer & at, bool skip_self) {
-    const bool many = n > 8 && heads == 8 && !skip_self;
-    if (!start(many ? kind.attend_many : kind.attend)) return;
-    const uint32_t args[] = {uint32_t(kind.window), uint32_t(kind.slots), heads, skip_self};
+    const bool split = n <= few;
+    if (!start(split ? kind.attend_split : kind.attend_many)) return;
+    const uint32_t args[] = {uint32_t(kind.window), uint32_t(kind.slots), heads, skip_self, uint32_t(n)};
     pass->bytes(0, args, sizeof args);
     pass->buffer(2, q);
     pass->buffer(3, keys[from]);
     pass->buffer(4, values[from]);
-    pass->buffer(5, out);
+    pass->buffer(5, split ? attend_parts : out);
     pass->buffer(6, at);
-    pass->dispatch(many ? n : size_t(n) * heads, 256);
+    pass->buffer(7, attend_tops);
+    pass->dispatch(split ? chunks * n : n, 256);
+    if (!split) return;
+    pass->wait();
+    pass->use(kind.attend_join);
+    pass->bytes(0, args, sizeof args);
+    pass->buffer(2, attend_parts);
+    pass->buffer(5, out);
+    pass->buffer(7, attend_tops);
+    pass->dispatch(size_t(n) * heads, kind.head / 4);
 }
 
 void Gemma::gate(const gpu::Buffer & a, At b, uint32_t b_stride, const gpu::Buffer & out, uint32_t width, int n) {

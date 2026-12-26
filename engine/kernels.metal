@@ -8,11 +8,6 @@ using namespace metal;
 
 // Keys and values are kept as 16-bit floats: attention spends its time reading them, so half the bytes
 // is less waiting. They are safe to shorten because both are normalised, so they stay small.
-#if KV16
-typedef half4 KV;
-#else
-typedef float4 KV;
-#endif
 
 constant uint NR0 = 4, NSG = 4;          // `mul`: matrix rows per SIMD group, SIMD groups per threadgroup
 
@@ -132,55 +127,6 @@ kernel void residual(constant Residual & a [[buffer(0)]], device const float4 * 
     for (uint l = 0; l < L; ++l) hv[l*32] = y[l]*scale*next_gain[l*32 + lane];
 }
 
-// Attention for one query head: the average of the values, weighted by softmax(query . key).
-// Walks back from the query's own position by age, up to the window, so no mask is needed.
-// skip = 1 leaves out the query's own position: the drafter runs before the main model has stored it.
-//
-// Softmax divides e^score by the sum of all e^score. To avoid overflow, everything is kept relative
-// to the largest score so far; when a larger one turns up, the partial sums are scaled down to match.
-// That needs one sweep and stores no scores. 8 SIMD groups take every 8th key each, then combine.
-struct Attend { uint window, slots, heads, skip; };
-constant uint TEAM = 8;
-kernel void attend(constant Attend & a [[buffer(0)]], device const float4 * q [[buffer(2)]],
-                   device const KV * keys [[buffer(3)]], device const KV * values [[buffer(4)]],
-                   device float4 * out [[buffer(5)]], constant uint & first [[buffer(6)]],
-                   uint id [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                   uint lane [[thread_index_in_simdgroup]]) {
-    constexpr uint n = H/4, L = H/128;                         // float4s per vector, and per lane
-    threadgroup float4 parts[TEAM][n];
-    threadgroup float2 tops[TEAM];                             // largest score, sum of e^(score - largest)
-
-    const uint pos = first + id/a.heads, count = min(pos + 1, a.window);
-    float4 query[L], acc[L];
-    for (uint l = 0; l < L; ++l) { query[l] = q[id*n + l*32 + lane]; acc[l] = 0; }
-    float top = -1e9f, sum = 0;
-    for (uint age = sg + a.skip; age < count; age += TEAM) {
-        const uint slot = (pos - age) % a.slots*n;
-        float s = 0;
-        for (uint l = 0; l < L; ++l) s += dot(query[l], float4(keys[slot + l*32 + lane]));
-        s = simd_sum(s);
-        const float higher = max(top, s), shrink = exp(top - higher), e = exp(s - higher);
-        for (uint l = 0; l < L; ++l) acc[l] = acc[l]*shrink + e*float4(values[slot + l*32 + lane]);
-        sum = sum*shrink + e;
-        top = higher;
-    }
-    for (uint l = 0; l < L; ++l) parts[sg][l*32 + lane] = acc[l];
-    if (lane == 0) tops[sg] = float2(top, sum);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint i = sg*32 + lane;                               // each thread finishes one float4
-    if (i >= n) return;
-    float best = tops[0].x, total = 0;
-    for (uint s = 1; s < TEAM; ++s) best = max(best, tops[s].x);
-    float4 mixed = 0;
-    for (uint s = 0; s < TEAM; ++s) {
-        const float e = exp(tops[s].x - best);
-        mixed += e*parts[s][i];
-        total += e*tops[s].y;
-    }
-    out[id*n + i] = mixed/total;
-}
-
 // out = gelu(a) * b. GELU is about 0 for negative a and about a for positive a.
 // Used by the MLP and by the per-layer input; b_stride steps from one token's b to the next.
 struct Gate { uint width, b_stride; };
@@ -205,12 +151,25 @@ kernel void copy(device const float4 * from [[buffer(0)]], device float4 * to [[
     to[i] = from[i];
 }
 
-// Attention for all 8 query heads of one token at once, for reading prompts. The heads look at the same keys, so
-// they make up one side of an 8x8 matrix multiply. The keys go by in portions of 256, oldest first:
-//   1. each SIMD group scores a share of the keys against the 8 heads;
-//   2. each SIMD group turns one head's scores into e^(score - largest so far), as in `attend`;
+// Attention for all query heads of one token: for each head, the average of the values, weighted by
+// softmax(query . key). The heads look at the same keys, so they make up one side of an 8x8 matrix multiply and
+// share one read. skip = 1 leaves out the token's own position: the drafter runs before the main model has stored it.
+//
+// Softmax divides e^score by the sum of all e^score. To avoid overflow, everything is kept relative to the largest
+// score so far; when a larger one turns up, the partial sums are scaled down to match. So one sweep is enough.
+// The keys go by in portions of 128, oldest first:
+//   1. each SIMD group scores a share of the keys against the heads;
+//   2. each SIMD group turns one head's scores into e^(score - largest so far);
 //   3. each SIMD group adds up a share of the value columns, weighted by those.
-constant uint PORTION = 256;
+//
+// A prompt has enough tokens to keep every GPU core busy, one token each (`attend_many`). For the few tokens of
+// a writing pass, `attend_split` deals the portions out to 7 threadgroups, one per core, and `attend_join` puts
+// their results together the way step 2 does.
+//
+// UNROLL matters: without it the compiler keeps the arrays of tiles in memory, which made step 3 four times slower.
+struct Attend { uint window, slots, heads, skip, tokens; };
+constant uint PORTION = 128, CHUNKS = 7;
+#define UNROLL _Pragma("clang loop unroll(full)")
 inline uint lane_row(uint l) { return (l/4 & 4) + l/2 % 4; }   // see tiles
 inline uint lane_col(uint l) { return (l/4 & 2)*2 + l % 2*2; }
 #if KV16
@@ -218,25 +177,28 @@ typedef half KV1; typedef half2 KV2; typedef simdgroup_half8x8 KV8x8;
 #else
 typedef float KV1; typedef float2 KV2; typedef simdgroup_float8x8 KV8x8;
 #endif
-kernel void attend_many(constant Attend & a [[buffer(0)]], device const float * q [[buffer(2)]],
+template <uint SPLIT>
+kernel void attend_heads(constant Attend & a [[buffer(0)]], device const float * q [[buffer(2)]],
                         device const KV1 * keys [[buffer(3)]], device const KV1 * values [[buffer(4)]],
                         device float * out [[buffer(5)]], constant uint & first [[buffer(6)]],
-                        uint id [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        device float2 * tops [[buffer(7)]],
+                        uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
     constexpr ushort KEYS = PORTION/64, COLS = H/64;           // 8x8 tiles per SIMD group: of keys, of value columns
     threadgroup float scores[8][PORTION];
     threadgroup float shrink[8], totals[8];
     const uint m = lane_row(lane), c = lane_col(lane);
-    const uint pos = first + id, count = min(pos + 1, a.window), oldest = pos + 1 - count;
-    device const float * mine = q + (id*8 + m)*H + c;          // this lane's head and first column
+    const uint id = tg % a.tokens, chunk = tg / a.tokens;       // the tokens of a chunk run side by side, to share its keys
+    const uint pos = first + id, seen = min(pos + 1, a.window), oldest = pos + 1 - seen, count = seen - a.skip;
+    device const float * mine = q + (id*a.heads + min(m, a.heads - 1))*H + c;      // this lane's head and first column
     float top = -1e9f, sum = 0;
     float2 acc[COLS] = {};
 
-    for (uint from = 0; from < count; from += PORTION) {
+    for (uint from = chunk*PORTION; from < count; from += SPLIT*PORTION) {
         // 1. scores: heads x keys
         device const KV1 * k0[KEYS], * k1[KEYS];
         simdgroup_float8x8 s[KEYS];
-        for (ushort t = 0; t < KEYS; ++t) {
+        UNROLL for (ushort t = 0; t < KEYS; ++t) {
             const uint key = from + (sg*KEYS + t)*8 + c;
             k0[t] = keys + (oldest + min(key, count - 1)) % a.slots*H + m;
             k1[t] = keys + (oldest + min(key + 1, count - 1)) % a.slots*H + m;
@@ -246,16 +208,16 @@ kernel void attend_many(constant Attend & a [[buffer(0)]], device const float * 
             simdgroup_float8x8 query;
             query.thread_elements()[0] = mine[i];
             query.thread_elements()[1] = mine[i + 1];
-            for (ushort t = 0; t < KEYS; ++t) {
+            UNROLL for (ushort t = 0; t < KEYS; ++t) {
                 KV8x8 key;
                 key.thread_elements()[0] = k0[t][i];
                 key.thread_elements()[1] = k1[t][i];
                 simdgroup_multiply_accumulate(s[t], query, key, s[t]);
             }
         }
-        for (ushort t = 0; t < KEYS; ++t) {
+        UNROLL for (ushort t = 0; t < KEYS; ++t) {
             const uint at = (sg*KEYS + t)*8 + c;
-            for (ushort e = 0; e < 2; ++e) scores[m][at + e] = from + at + e < count ? s[t].thread_elements()[e] : -INFINITY;
+            UNROLL for (ushort e = 0; e < 2; ++e) scores[m][at + e] = from + at + e < count ? s[t].thread_elements()[e] : -INFINITY;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -272,7 +234,7 @@ kernel void attend_many(constant Attend & a [[buffer(0)]], device const float * 
 
         // 3. the weighted sum of the values, for H/8 of the columns
         simdgroup_float8x8 total[COLS];
-        for (ushort t = 0; t < COLS; ++t) {
+        UNROLL for (ushort t = 0; t < COLS; ++t) {
             total[t].thread_elements()[0] = acc[t].x*shrink[m];
             total[t].thread_elements()[1] = acc[t].y*shrink[m];
         }
@@ -280,7 +242,7 @@ kernel void attend_many(constant Attend & a [[buffer(0)]], device const float * 
             simdgroup_float8x8 weight;
             simdgroup_load(weight, &scores[0][i], PORTION);
             device const KV1 * v = values + (oldest + min(from + i + m, count - 1)) % a.slots*H + sg*COLS*8 + c;
-            for (ushort t = 0; t < COLS; ++t) {
+            UNROLL for (ushort t = 0; t < COLS; ++t) {
                 const KV2 y = *(device const KV2 *) (v + t*8);
                 KV8x8 value;
                 value.thread_elements()[0] = y.x;
@@ -288,10 +250,31 @@ kernel void attend_many(constant Attend & a [[buffer(0)]], device const float * 
                 simdgroup_multiply_accumulate(total[t], weight, value, total[t]);
             }
         }
-        for (ushort t = 0; t < COLS; ++t) acc[t] = float2(total[t].thread_elements()[0], total[t].thread_elements()[1]);
+        UNROLL for (ushort t = 0; t < COLS; ++t) acc[t] = float2(total[t].thread_elements()[0], total[t].thread_elements()[1]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (ushort t = 0; t < COLS; ++t) *(device float2 *) (out + (id*8 + m)*H + sg*COLS*8 + t*8 + c) = acc[t]/totals[m];
+    if (SPLIT > 1 && lane == 0 && sg < a.heads) tops[tg*a.heads + sg] = float2(top, sum);      // step 2 was for head sg
+    if (m >= a.heads) return;
+    const uint row = (tg*a.heads + m)*H + sg*COLS*8 + c;
+    UNROLL for (ushort t = 0; t < COLS; ++t) *(device float2 *) (out + row + t*8) = SPLIT == 1 ? acc[t]/totals[m] : acc[t];
+}
+typedef decltype(attend_heads<1>) AttendHeads;
+template [[host_name("attend_many")]] kernel AttendHeads attend_heads<1>;
+template [[host_name("attend_split")]] kernel AttendHeads attend_heads<CHUNKS>;
+
+// Put the chunks of `attend_split` together, for one head of one token.
+kernel void attend_join(constant Attend & a [[buffer(0)]], device const float4 * parts [[buffer(2)]], device float4 * out [[buffer(5)]],
+                        device const float2 * tops [[buffer(7)]], uint id [[threadgroup_position_in_grid]], uint i [[thread_position_in_threadgroup]]) {
+    float best = -INFINITY, total = 0;
+    for (uint c = 0; c < CHUNKS; ++c) best = max(best, tops[c*a.tokens*a.heads + id].x);
+    float4 mixed = 0;
+    for (uint c = 0; c < CHUNKS; ++c) {
+        const uint from = c*a.tokens*a.heads + id;
+        const float e = exp(tops[from].x - best);
+        mixed += e*parts[from*(H/4) + i];
+        total += e*tops[from].y;
+    }
+    out[id*(H/4) + i] = mixed/total;
 }
 
 // y = W x for 4 or more vectors, with the GPU's 8x8 matrix multiply. It always does 8 vectors per tile; with
