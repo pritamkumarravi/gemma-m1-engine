@@ -26,6 +26,7 @@ check() {                             # name, expected number of results, layers
 echo "32-bit cache"; export KV32=1 LIMIT=1e-4
 DUMP_ONLY= check short $every $all 6 $short
 check long $some $layers 7 $long
+check long $some $layers 45 $long          # 32 + 13: the multiply for many tokens
 echo "16-bit cache"; unset KV32; export LIMIT=3e-3
 DUMP_ONLY= check short $every $all 6 $short
 check long $some $layers 7 $long

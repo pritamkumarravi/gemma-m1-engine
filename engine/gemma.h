@@ -69,7 +69,7 @@ private:
     struct Kind {                        // sliding or global layers
         int head, window, slots;
         std::vector<double> freq;        // RoPE: how far each pair turns per position
-        gpu::Kernel norm_turn, norm_turn_store, attend;
+        gpu::Kernel norm_turn, norm_turn_store, attend, attend_many;
         gpu::Buffer turn;                // cosines and sines for the current tokens
     };
 
@@ -96,6 +96,8 @@ private:
     std::string gain_after(int i) const; // the norm that follows layer i
     void layer(int i, int n);          // expects x, and its norm in h; leaves the same for the next layer
     void score(int n, int rows);
+    void read(const std::vector<int> & tokens);
+    void encode_last(int n);
     void encode(int n, int layers, int score_rows);               // write the GPU commands for a pass
     void tell(const std::string & name, const gpu::Buffer & b, size_t tokens, size_t width, Place from = {}, bool half = false);
 
@@ -123,8 +125,12 @@ private:
     std::vector<bool> sliding;
     Kind kinds[2];                       // [0] global, [1] sliding
     std::vector<gpu::Buffer> keys, values;                        // one pair per layer 0-14
-    gpu::Kernel mul_kernels[4], mul_tiles, norm_kernel, norm_store_kernel, residual_kernel, gate_kernel, add_kernel;
+    gpu::Kernel mul_kernels[4], mul_tiles, mul_many, norm_kernel, norm_store_kernel, residual_kernel, gate_kernel, add_kernel, copy_kernel;
     gpu::Buffer ones, x, h, a, b, q, k, v, per_layer, logits;             // work space; x carries the tokens from layer to layer
+    struct { gpu::Buffer x, per_layer, where, turn[2]; } other;   // a second set of inputs, for `read`
+    bool reading = false;                // this pass is for a prompt: only the caches matter
+    bool alone = false;                  // these layers are for the prompt's last token only, moved to row 0
+    gpu::Buffer last_where, last_turn[2];                         // its position and RoPE turns
     std::unique_ptr<gpu::Pass> pass;     // the one being written
     std::unique_ptr<gpu::Pass> ahead, ahead_draft;                // written early, while the GPU was busy
     int ahead_rows = 0, ahead_drafts = 0;                         // and what they are for

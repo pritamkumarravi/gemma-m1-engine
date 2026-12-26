@@ -49,6 +49,7 @@ int main(int argc, char ** argv) {
     const int drafts = getenv("DRAFTS") ? atoi(getenv("DRAFTS")) : 0;
     const string drafter = drafts ? (fs::path(argv[1]).parent_path() / "mtp-gemma-4-E2B-it.gguf").string() : "";
     if (drafts < 0 || drafts > Gemma::max_drafts) { fprintf(stderr, "DRAFTS must be 0 to %d\n", Gemma::max_drafts); return 1; }
+    const int batch = getenv("BATCH") ? atoi(getenv("BATCH")) : 128;          // most prompt tokens in one pass
     auto sampler = [](const Gemma & model) {
         Sampler s;
         s.softcap = model.softcap;
@@ -60,14 +61,14 @@ int main(int argc, char ** argv) {
         if (argc > 4 || (argc > 3 && !maths)) return usage();
         const int context = 8192;
         const string small = fs::path(argv[1]).parent_path() / "mtp-gemma-4-E2B-it.gguf";
-        Gemma model(argv[1], kernels, context, 48, kv16, small, true);
+        Gemma model(argv[1], kernels, context, batch, kv16, small, true);
         if (!getenv("GREEDY")) model.choose = sampler(model);
         return chat(model, Tokenizer(model.file()), context, maths);
     }
     if (mode == "pick" && argc >= 5) {
         vector<int> tokens;
         for (int i = 4; i < argc; ++i) tokens.push_back(atoi(argv[i]));
-        Gemma model(argv[1], kernels, std::max<int>(1024, tokens.size()), 48, kv16);
+        Gemma model(argv[1], kernels, std::max<int>(1024, tokens.size()), batch, kv16);
         model.next(tokens);
         Sampler s = sampler(model);
         for (int i = 0; i < atoi(argv[3]); ++i) printf("%d\n", s(model.scores(), model.n_words()));
@@ -80,7 +81,7 @@ int main(int argc, char ** argv) {
         const int count = atoi(argv[3]);
         vector<int> tokens;
         for (int i = 4; i < argc; ++i) tokens.push_back(atoi(argv[i]));
-        Gemma model(argv[1], kernels, std::max<int>(8192, tokens.size() + 1), 48, kv16, drafter);
+        Gemma model(argv[1], kernels, std::max<int>(8192, tokens.size() + 1), batch, kv16, drafter);
         model.overlap = !serial;
         if (getenv("SEED")) model.choose = sampler(model);           // SEED=n picks at random, repeatably
         std::ofstream scores;
@@ -139,7 +140,7 @@ int main(int argc, char ** argv) {
         };
         for (size_t i = 0; i < tokens.size(); i += batch) {
             const vector<int> part(tokens.begin() + i, tokens.begin() + std::min(i + batch, tokens.size()));
-            model.forward(part, layers, layers == model.n_layers ? part.size() : 0);
+            model.forward(part, layers, layers == model.n_layers && batch <= 8 ? part.size() : 0);     // room to score 8 tokens
         }
         if (drafts) for (int t : model.draft(atoi(getenv("LAST")), drafts)) printf("%d ", t);      // guesses after token LAST
         for (float & v : results.count("result_output") ? results["result_output"].data : none) v = model.squash(v);

@@ -77,8 +77,8 @@ Gemma::Gemma(const string & model, const string & kernels, int context, int batc
     source << f.rdbuf();
 
     // A sliding layer must keep the window, plus the new tokens written before the oldest of them reads.
-    kinds[0] = {int(number("attention.key_length")), context, context, {}, {}, {}, {}, {}};
-    kinds[1] = {int(number("attention.key_length_swa")), window, keep_all ? context : std::min(context, window + batch), {}, {}, {}, {}, {}};
+    kinds[0] = {int(number("attention.key_length")), context, context, {}, {}, {}, {}, {}, {}};
+    kinds[1] = {int(number("attention.key_length_swa")), window, keep_all ? context : std::min(context, window + batch), {}, {}, {}, {}, {}, {}};
     for (int s : {0, 1}) {
         auto & kind = kinds[s];
         kind.freq = frequencies(main, "", s, kind.head);
@@ -86,7 +86,8 @@ Gemma::Gemma(const string & model, const string & kernels, int context, int batc
         kind.norm_turn = gpu::kernel(library, "norm_turn");
         kind.norm_turn_store = kv16 ? gpu::kernel(library, "norm_turn_store") : kind.norm_turn;
         kind.attend = gpu::kernel(library, "attend");
-        need(kind.attend.max_threads >= 256, "attention does not fit this GPU");
+        kind.attend_many = gpu::kernel(library, "attend_many");
+        need(std::min(kind.attend.max_threads, kind.attend_many.max_threads) >= 256, "attention does not fit this GPU");
         kind.turn = gpu::alloc(size_t(batch) * kind.head * 4);
     }
     for (int r = 1; r <= 3; ++r) {
@@ -96,11 +97,14 @@ Gemma::Gemma(const string & model, const string & kernels, int context, int batc
         if (r == 1) {
             mul_tiles = gpu::kernel(library, "mul_tiles");
             need(mul_tiles.max_threads >= 128, "the multiply does not fit this GPU");
+            mul_many = gpu::kernel(library, "mul_many");
+            need(mul_many.max_threads >= 128, "the multiply does not fit this GPU");
             norm_kernel = gpu::kernel(library, "norm");
             norm_store_kernel = kv16 ? gpu::kernel(library, "norm_store") : norm_kernel;
             residual_kernel = gpu::kernel(library, "residual");
             gate_kernel = gpu::kernel(library, "gate");
             add_kernel = gpu::kernel(library, "add");
+            copy_kernel = gpu::kernel(library, "copy");
         }
     }
 
@@ -110,6 +114,7 @@ Gemma::Gemma(const string & model, const string & kernels, int context, int batc
     x = rows(d); h = rows(d); a = rows(std::max<size_t>(wide, ple * n_layers)); b = rows(wide);
     q = rows(heads * kinds[0].head); k = rows(kinds[0].head); v = rows(kinds[0].head);
     per_layer = rows(ple * n_layers);
+    other = {rows(d), rows(ple * n_layers), gpu::alloc(4), {gpu::alloc(kinds[0].turn.size), gpu::alloc(kinds[1].turn.size)}};
     ones = gpu::alloc(kinds[0].head * 4);
     std::fill_n(reinterpret_cast<float *>(ones.data), kinds[0].head, 1.0f);
     for (int i = 0; i < n_own_kv; ++i) {
@@ -117,6 +122,8 @@ Gemma::Gemma(const string & model, const string & kernels, int context, int batc
         keys.push_back(gpu::alloc(size));
         values.push_back(gpu::alloc(size));
     }
+    last_where = gpu::alloc(4);
+    for (int s : {0, 1}) last_turn[s] = gpu::alloc(kinds[s].head * 4);
     logits = gpu::alloc((max_drafts + 1) * vocabulary->size() * 4);
     zero = gpu::alloc(4);
     where = gpu::alloc(4);
@@ -170,17 +177,21 @@ bool Gemma::start(const gpu::Kernel & k) {
 void Gemma::mul(const string & name, const gpu::Buffer & in, const gpu::Buffer & out, int n, size_t in_row, size_t out_floats) {
     const auto & t = tensor(name);
     need(t.type == 2 && t.rows() % 16 == 0, name + " has an unexpected type or shape");
-    for (int done = 0; done < n;) {      // up to 8 tokens share one read of the weights
-        const bool tiles = n - done > 3;
-        const int r = std::min(tiles ? 8 : 3, n - done);
+    for (int done = 0; done < n;) {      // as many tokens as possible share one read of the weights
+        const int left = n - done, r = std::min(left, 32);
         const uint32_t args[] = {uint32_t(t.rows()), uint32_t(t.cols()), uint32_t(r)};
-        need(!tiles || in.size >= (in_row + done + 8) * t.cols() * 4, name + " does not fit mul_tiles");
-        pass->use(tiles ? mul_tiles : mul_kernels[r]);
-        if (tiles) pass->scratch(0, 4 * 64 * 8);
+        const size_t from = (in_row + done) * t.cols() * 4, to = (out_floats + done * t.rows()) * 4;
+        pass->use(r > 8 ? mul_many : r > 3 ? mul_tiles : mul_kernels[r]);
+        if (r > 8) {
+            pass->scratch(0, 4 * 8 * 32 * 8);
+        } else if (r > 3) {
+            need(in.size >= from + 8 * t.cols() * 4, name + " does not fit mul_tiles");
+            pass->scratch(0, 4 * 64 * 8);
+        }
         pass->bytes(0, args, sizeof args);
         bind(1, find(name));
-        pass->buffer(2, in, (in_row + done) * t.cols() * 4);
-        pass->buffer(3, out, (out_floats + done * t.rows()) * 4);
+        pass->buffer(2, in, from);
+        pass->buffer(3, out, to);
         pass->dispatch(t.rows() / 16, 128);
         done += r;
     }
@@ -248,7 +259,8 @@ void Gemma::residual(const gpu::Kernel & kernel, const string & gain, const stri
 // What each query finds in the cache of layer `from`.
 void Gemma::attend(const Kind & kind, const gpu::Buffer & q, int from, const gpu::Buffer & out, uint32_t heads, int n,
                    const gpu::Buffer & at, bool skip_self) {
-    if (!start(kind.attend)) return;
+    const bool many = n > 8 && heads == 8 && !skip_self;
+    if (!start(many ? kind.attend_many : kind.attend)) return;
     const uint32_t args[] = {uint32_t(kind.window), uint32_t(kind.slots), heads, skip_self};
     pass->bytes(0, args, sizeof args);
     pass->buffer(2, q);
@@ -256,7 +268,7 @@ void Gemma::attend(const Kind & kind, const gpu::Buffer & q, int from, const gpu
     pass->buffer(4, values[from]);
     pass->buffer(5, out);
     pass->buffer(6, at);
-    pass->dispatch(size_t(n) * heads, 256);
+    pass->dispatch(many ? n : size_t(n) * heads, 256);
 }
 
 void Gemma::gate(const gpu::Buffer & a, At b, uint32_t b_stride, const gpu::Buffer & out, uint32_t width, int n) {
@@ -336,13 +348,15 @@ void Gemma::layer(int i, int n) {
     // 1. attention: tokens exchange information
     int from = i;                        // whose keys and values to read
     const bool own = i < n_own_kv;
-    mul(p + "attn_q", h, q, n);
+    // Of a prompt's tokens, the layers that follow the last cache need only its keys and values.
+    const bool only_kv = reading && i == n_own_kv - 1;
+    if (!only_kv) mul(p + "attn_q", h, q, n);
     if (own) {
         mul(p + "attn_k", h, k, n);
         mul(p + "attn_v", h, v, n);
     }
     pass->wait();
-    norm_turn(kind, p + "attn_q_norm", q, q, heads, n, kind.turn); tell("Qcur_pos" + id, q, n, heads * H);
+    if (!only_kv) norm_turn(kind, p + "attn_q_norm", q, q, heads, n, alone ? last_turn[sliding[i]] : kind.turn); tell("Qcur_pos" + id, q, n, heads * H);
     if (own) {
         const Place cache = {uint32_t(position), uint32_t(kind.slots)};
         norm_turn(kind, p + "attn_k_norm", k, keys[i], 1, n, kind.turn, cache);
@@ -353,7 +367,8 @@ void Gemma::layer(int i, int n) {
         while (sliding[from] != sliding[i]) --from;
     }
     pass->wait();
-    attend(kind, q, from, a, heads, n, where, false);
+    if (only_kv) return;
+    attend(kind, q, from, a, heads, n, alone ? last_where : where, false);
     pass->wait();
     mul(p + "attn_output", a, h, n);
     pass->wait();
@@ -435,13 +450,62 @@ double Gemma::forward(const vector<int> & tokens, int layers, int score_rows) {
     return spent;
 }
 
+// The last part of a prompt. Every token goes through the layers that have a cache, but only the last
+// one has to go through the rest. It moves to row 0 for that.
+void Gemma::encode_last(int n) {
+    const int last = seen + n - 1;
+    *reinterpret_cast<uint32_t *>(last_where.data) = last;
+    for (int s : {0, 1}) set_turn(kinds[s].freq, last, reinterpret_cast<float *>(last_turn[s].data));
+    encode(n, n_own_kv, 0);
+    if (n > 1) {
+        const std::pair<const gpu::Buffer *, size_t> rows[] = {{&x, d}, {&h, d}, {&per_layer, size_t(ple) * n_layers}};
+        for (auto [b, width] : rows) {
+            pass->use(copy_kernel);
+            pass->buffer(0, *b, (n - 1) * width * 4);
+            pass->buffer(1, *b);
+            pass->dispatch(width / 128, 32);
+        }
+        pass->wait();
+    }
+    alone = true;
+    for (int i = n_own_kv; i < n_layers; ++i) layer(i, 1);
+    score(1, 1);
+    alone = false;
+    final_row = 0;
+}
+
+// Read a prompt: put its tokens into the cache and score what follows the last one. The CPU prepares each batch while the GPU runs the one before,
+// so there are two sets of input buffers, used in turn.
+void Gemma::read(const vector<int> & tokens) {
+    need(!note, "read() does not report results");
+    need(seen + tokens.size() <= size_t(kinds[0].slots), "the context is full");
+    std::unique_ptr<gpu::Pass> running;
+    bool swapped = false;
+    auto swap = [&] {
+        std::swap(x, other.x);
+        std::swap(per_layer, other.per_layer);
+        std::swap(where, other.where);
+        for (int s : {0, 1}) std::swap(kinds[s].turn, other.turn[s]);
+        swapped = !swapped;
+    };
+    for (size_t i = 0; i < tokens.size(); i += batch) {
+        if (i) swap();
+        const vector<int> part(tokens.begin() + i, tokens.begin() + std::min(i + batch, tokens.size()));
+        prepare(part);
+        reading = i + batch < tokens.size();
+        if (reading) encode(part.size(), n_own_kv, 0); else encode_last(part.size());
+        if (running) gpu_ms += running->finish();
+        running = std::move(pass);
+        running->start();
+        seen += part.size();
+    }
+    if (running) gpu_ms += running->finish();
+    if (swapped) swap();                 // passes written early expect the first set
+}
+
 int Gemma::next(const vector<int> & tokens) {
     need(!tokens.empty(), "no tokens");
-    // Layers 15-34 store nothing for later tokens, so only the last token has to go through them.
-    const int last = tokens.size() - 1;
-    for (int i = 0; i < last; i += batch)
-        gpu_ms += forward({tokens.begin() + i, tokens.begin() + std::min(i + batch, last)}, n_own_kv);
-    gpu_ms += forward({tokens[last]}, n_layers, 1);
+    if (tokens.size() == 1) gpu_ms += forward(tokens, n_layers, 1); else read(tokens);
     // The model also squashes its scores with softcap * tanh(score / softcap). That keeps their order,
     // so it cannot change which one is largest.
     return pick(scores());

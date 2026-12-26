@@ -201,15 +201,107 @@ kernel void add(constant float & scale [[buffer(0)]], device const float4 * a [[
     out[id] = (a[id] + b[id])*scale;
 }
 
+kernel void copy(device const float4 * from [[buffer(0)]], device float4 * to [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    to[i] = from[i];
+}
+
+// Attention for all 8 query heads of one token at once, for reading prompts. The heads look at the same keys, so
+// they make up one side of an 8x8 matrix multiply. The keys go by in portions of 256, oldest first:
+//   1. each SIMD group scores a share of the keys against the 8 heads;
+//   2. each SIMD group turns one head's scores into e^(score - largest so far), as in `attend`;
+//   3. each SIMD group adds up a share of the value columns, weighted by those.
+constant uint PORTION = 256;
+inline uint lane_row(uint l) { return (l/4 & 4) + l/2 % 4; }   // see mul_tiles
+inline uint lane_col(uint l) { return (l/4 & 2)*2 + l % 2*2; }
+#if KV16
+typedef half KV1; typedef half2 KV2; typedef simdgroup_half8x8 KV8x8;
+#else
+typedef float KV1; typedef float2 KV2; typedef simdgroup_float8x8 KV8x8;
+#endif
+kernel void attend_many(constant Attend & a [[buffer(0)]], device const float * q [[buffer(2)]],
+                        device const KV1 * keys [[buffer(3)]], device const KV1 * values [[buffer(4)]],
+                        device float * out [[buffer(5)]], constant uint & first [[buffer(6)]],
+                        uint id [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    constexpr ushort KEYS = PORTION/64, COLS = H/64;           // 8x8 tiles per SIMD group: of keys, of value columns
+    threadgroup float scores[8][PORTION];
+    threadgroup float shrink[8], totals[8];
+    const uint m = lane_row(lane), c = lane_col(lane);
+    const uint pos = first + id, count = min(pos + 1, a.window), oldest = pos + 1 - count;
+    device const float * mine = q + (id*8 + m)*H + c;          // this lane's head and first column
+    float top = -1e9f, sum = 0;
+    float2 acc[COLS] = {};
+
+    for (uint from = 0; from < count; from += PORTION) {
+        // 1. scores: heads x keys
+        device const KV1 * k0[KEYS], * k1[KEYS];
+        simdgroup_float8x8 s[KEYS];
+        for (ushort t = 0; t < KEYS; ++t) {
+            const uint key = from + (sg*KEYS + t)*8 + c;
+            k0[t] = keys + (oldest + min(key, count - 1)) % a.slots*H + m;
+            k1[t] = keys + (oldest + min(key + 1, count - 1)) % a.slots*H + m;
+            s[t] = simdgroup_float8x8(0);
+        }
+        for (uint i = 0; i < H; i += 8) {
+            simdgroup_float8x8 query;
+            query.thread_elements()[0] = mine[i];
+            query.thread_elements()[1] = mine[i + 1];
+            for (ushort t = 0; t < KEYS; ++t) {
+                KV8x8 key;
+                key.thread_elements()[0] = k0[t][i];
+                key.thread_elements()[1] = k1[t][i];
+                simdgroup_multiply_accumulate(s[t], query, key, s[t]);
+            }
+        }
+        for (ushort t = 0; t < KEYS; ++t) {
+            const uint at = (sg*KEYS + t)*8 + c;
+            for (ushort e = 0; e < 2; ++e) scores[m][at + e] = from + at + e < count ? s[t].thread_elements()[e] : -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. weights, for head number sg
+        float best = -INFINITY;
+        for (uint i = lane; i < PORTION; i += 32) best = max(best, scores[sg][i]);
+        const float higher = max(top, simd_max(best)), less = exp(top - higher);
+        float added = 0;
+        for (uint i = lane; i < PORTION; i += 32) added += scores[sg][i] = exp(scores[sg][i] - higher);
+        sum = sum*less + simd_sum(added);
+        top = higher;
+        if (lane == 0) { shrink[sg] = less; totals[sg] = sum; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. the weighted sum of the values, for H/8 of the columns
+        simdgroup_float8x8 total[COLS];
+        for (ushort t = 0; t < COLS; ++t) {
+            total[t].thread_elements()[0] = acc[t].x*shrink[m];
+            total[t].thread_elements()[1] = acc[t].y*shrink[m];
+        }
+        for (uint i = 0; i < PORTION && from + i < count; i += 8) {
+            simdgroup_float8x8 weight;
+            simdgroup_load(weight, &scores[0][i], PORTION);
+            device const KV1 * v = values + (oldest + min(from + i + m, count - 1)) % a.slots*H + sg*COLS*8 + c;
+            for (ushort t = 0; t < COLS; ++t) {
+                const KV2 y = *(device const KV2 *) (v + t*8);
+                KV8x8 value;
+                value.thread_elements()[0] = y.x;
+                value.thread_elements()[1] = y.y;
+                simdgroup_multiply_accumulate(total[t], weight, value, total[t]);
+            }
+        }
+        for (ushort t = 0; t < COLS; ++t) acc[t] = float2(total[t].thread_elements()[0], total[t].thread_elements()[1]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (ushort t = 0; t < COLS; ++t) *(device float2 *) (out + (id*8 + m)*H + sg*COLS*8 + t*8 + c) = acc[t]/totals[m];
+}
+
 // y = W x for 4 to 8 vectors. `mul` runs out of registers there, so this one uses the GPU's 8x8 matrix
 // multiply. That always does 8 vectors: with fewer, the rest is computed and thrown away, so x must
 // have 8 rows of memory behind it. The method is from llama.cpp's kernel_mul_mv_mma (MIT licence).
 //
 // Each lane holds 2 neighbouring elements of an 8x8 matrix: row `m`, columns `c` and `c + 1`. Knowing that,
 // a lane can unpack its own 2 elements straight into the matrix, without a detour through shared memory.
+// (lane_row and lane_col say which.)
 // A threadgroup does 16 matrix rows (2 tiles); its 4 SIMD groups take every 4th block of them.
-inline uint lane_row(uint l) { return (l/4 & 4) + l/2 % 4; }
-inline uint lane_col(uint l) { return (l/4 & 2)*2 + l % 2*2; }
 struct MulTiles { uint rows, cols, used; };
 kernel void mul_tiles(constant MulTiles & a [[buffer(0)]], device const ushort * w [[buffer(1)]],
                       device const float * x [[buffer(2)]], device float * out [[buffer(3)]],
@@ -271,6 +363,77 @@ kernel void mul_tiles(constant MulTiles & a [[buffer(0)]], device const ushort *
     float2 total = 0;
     for (ushort g = 0; g < 4; ++g) total += ((threadgroup float2 *) parts)[g*64 + sg*32 + lane];
     for (ushort e = 0; e < 2; ++e) if (c + e < a.used) out[(c + e)*a.rows + tg*16 + sg*8 + m] = total[e];
+}
+
+// y = W x for 9 to 32 vectors, for reading prompts. As `mul_tiles`, but with 4 tiles of 8 vectors for each
+// tile of weights: 32 vectors share one read. It does not fetch ahead, because here the arithmetic takes
+// longer than the reading. With fewer than 32 vectors the last one is repeated and the extra results dropped.
+constant ushort HIGH = 2, WIDE = 4;              // tiles of matrix rows, tiles of vectors
+kernel void mul_many(constant MulTiles & a [[buffer(0)]], device const ushort * w [[buffer(1)]],
+                     device const float * x [[buffer(2)]], device float * out [[buffer(3)]],
+                     threadgroup float2 * parts [[threadgroup(0)]],
+                     uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    const uint m = lane_row(lane), c = lane_col(lane), blocks = a.cols/32;
+    device const ushort * p[HIGH];
+    for (ushort t = 0; t < HIGH; ++t) p[t] = w + (ulong) ((tg*HIGH + t)*8 + m)*blocks*9;
+    device const float2 * v[WIDE][2];
+    for (ushort r = 0; r < WIDE; ++r)
+        for (ushort e = 0; e < 2; ++e) v[r][e] = (device const float2 *) (x + min(r*8 + c + e, a.used - 1)*a.cols) + m;
+
+    float2 sum[WIDE][HIGH] = {};
+    for (uint b = sg; b < blocks; b += 4) {
+        ushort2 q[HIGH];
+        float d[HIGH];
+        float2 lo[WIDE][2], hi[WIDE][2];
+        for (ushort t = 0; t < HIGH; ++t) {
+            device const ushort * block = p[t] + b*9;
+            d[t] = as_type<half>(block[0]);
+            q[t] = ushort2(block[1 + c], block[2 + c]);
+        }
+        for (ushort r = 0; r < WIDE; ++r) {
+            for (ushort e = 0; e < 2; ++e) {
+                lo[r][e] = v[r][e][b*16];
+                hi[r][e] = v[r][e][b*16 + 8]*(1.0f/16);
+            }
+        }
+        simdgroup_float8x8 part[WIDE][HIGH];
+        for (ushort r = 0; r < WIDE; ++r) for (ushort t = 0; t < HIGH; ++t) part[r][t] = simdgroup_float8x8(0);
+        #pragma clang loop unroll(full)
+        for (ushort s = 0; s < 4; ++s) {
+            const bool high = s % 2, odd = s/2;
+            simdgroup_float8x8 vectors[WIDE];
+            #pragma clang loop unroll(full)
+            for (ushort r = 0; r < WIDE; ++r) {
+                for (ushort e = 0; e < 2; ++e) {
+                    const float2 y = high ? hi[r][e] : lo[r][e];
+                    vectors[r].thread_elements()[e] = odd ? y.y : y.x;
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (ushort t = 0; t < HIGH; ++t) {
+                const ushort2 code = odd ? q[t] >> 8 : q[t];
+                const half2 weight = high ? as_type<half2>(ushort2((code & 0xF0) | 0x6400)) - 1152.0h
+                                          : as_type<half2>(ushort2((code & 0x0F) | 0x6400)) - 1032.0h;
+                simdgroup_half8x8 weights;
+                weights.thread_elements()[0] = weight.x;
+                weights.thread_elements()[1] = weight.y;
+                #pragma clang loop unroll(full)
+                for (ushort r = 0; r < WIDE; ++r) simdgroup_multiply_accumulate(part[r][t], weights, vectors[r], part[r][t]);
+            }
+        }
+        for (ushort r = 0; r < WIDE; ++r)
+            for (ushort t = 0; t < HIGH; ++t) sum[r][t] += d[t]*float2(part[r][t].thread_elements()[0], part[r][t].thread_elements()[1]);
+    }
+
+    for (ushort r = 0; r < WIDE; ++r) for (ushort t = 0; t < HIGH; ++t) parts[((sg*WIDE + r)*HIGH + t)*32 + lane] = sum[r][t];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint tile = sg; tile < WIDE*HIGH; tile += 4) {        // each SIMD group adds up 2 of the 8 tiles
+        float2 total = 0;
+        for (uint g = 0; g < 4; ++g) total += parts[(g*WIDE*HIGH + tile)*32 + lane];
+        const uint r = tile/HIGH*8 + c, row = (tg*HIGH + tile % HIGH)*8 + m;
+        for (ushort e = 0; e < 2; ++e) if (r + e < a.used) out[(r + e)*a.rows + row] = total[e];
+    }
 }
 
 // ---- for drafting ----
