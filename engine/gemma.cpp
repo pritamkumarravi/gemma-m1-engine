@@ -43,7 +43,7 @@ static int largest(const float * v, size_t n) {
     return std::max_element(v + group, v + group + 64) - v;
 }
 
-Gemma::Gemma(const string & model, const string & kernels, int context, int batch, bool kv16, const string & drafter)
+Gemma::Gemma(const string & model, const string & kernels, int context, int batch, bool kv16, const string & drafter, bool keep_all)
     : main(model), batch(batch), kv16(kv16) {
     const GGUF & file = main.file;
     for (auto & t : file.tensors) by_name[t.name] = {&t, &main};
@@ -78,7 +78,7 @@ Gemma::Gemma(const string & model, const string & kernels, int context, int batc
 
     // A sliding layer must keep the window, plus the new tokens written before the oldest of them reads.
     kinds[0] = {int(number("attention.key_length")), context, context, {}, {}, {}, {}, {}};
-    kinds[1] = {int(number("attention.key_length_swa")), window, std::min(context, window + batch), {}, {}, {}, {}, {}};
+    kinds[1] = {int(number("attention.key_length_swa")), window, keep_all ? context : std::min(context, window + batch), {}, {}, {}, {}, {}};
     for (int s : {0, 1}) {
         auto & kind = kinds[s];
         kind.freq = frequencies(main, "", s, kind.head);
@@ -444,8 +444,15 @@ int Gemma::next(const vector<int> & tokens) {
     gpu_ms += forward({tokens[last]}, n_layers, 1);
     // The model also squashes its scores with softcap * tanh(score / softcap). That keeps their order,
     // so it cannot change which one is largest.
-    const float * s = reinterpret_cast<const float *>(logits.data);
-    return largest(s, vocabulary->size());
+    return pick(scores());
+}
+
+int Gemma::pick(const float * s) const { return choose ? choose(s, n_words()) : largest(s, n_words()); }
+
+void Gemma::rewind(int to) {
+    const auto & s = kinds[1];           // a sliding layer needs the window before `to`, which may be overwritten by now
+    need(to >= 0 && to <= seen && (to == 0 || seen - to + max_drafts <= s.slots - s.window || seen <= s.slots), "cannot go back that far");
+    seen = to;
 }
 
 float Gemma::squash(float score) const { return softcap * tanhf(score / softcap); }
@@ -583,7 +590,7 @@ vector<int> Gemma::next_few(int last, int drafts) {
     vector<int> made;
     int right = 0;
     for (;; ++right) {
-        made.push_back(largest(scores() + size_t(right) * n_words(), n_words()));
+        made.push_back(pick(scores() + size_t(right) * n_words()));
         if (right == drafts || made.back() != guesses[right]) break;
     }
     seen -= drafts - right;              // forget the wrong guesses; the next pass writes over them

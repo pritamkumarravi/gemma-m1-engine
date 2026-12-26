@@ -17,14 +17,21 @@ public:
     using Note = std::function<void(const std::string & name, const float * data, size_t tokens, size_t width)>;
 
     Gemma(const std::string & model, const std::string & kernels, int context, int batch, bool kv16 = true,
-          const std::string & drafter = "");
+          const std::string & drafter = "", bool keep_all = false);
+    // `keep_all`: sliding layers keep every token too, not only their window, so that `rewind` can go anywhere
 
     // Run `tokens` (at most `batch`) through the first `layers` layers. Returns GPU milliseconds.
     // They continue the tokens already in the cache.
     // With all layers, `score_rows` of the last tokens are also scored against the vocabulary.
     double forward(const std::vector<int> & tokens, int layers, int score_rows = 0);
 
-    // Read `tokens` and return the likeliest next one.
+    // Forget all but the first `to` tokens.
+    void rewind(int to);
+
+    // How to pick a token from its scores (before squash). The likeliest, unless this is set.
+    std::function<int(const float * scores, size_t n)> choose;
+
+    // Read `tokens` and return the next one.
     int next(const std::vector<int> & tokens);
 
     // The same text, several tokens at a time. `last` is the newest token, not yet read. The small drafter
@@ -41,7 +48,9 @@ public:
     size_t n_words() const { return vocabulary->size(); }
 
     std::string text(int token) const;
+    float softcap;
     float squash(float score) const;     // the model's final scores
+    const GGUF & file() const { return main.file; }
     bool ends(int token) const;          // is this an end-of-answer token?
 
     // GPU milliseconds for one token in one layer, averaged over many runs in a single pass, because
@@ -78,6 +87,7 @@ private:
     void set_turn(const std::vector<double> & freq, int at, float * row) const;
     void open_drafter(const std::string & path, const std::string & source);
     void encode_draft(int drafts);
+    int pick(const float * scores) const;
     void bind(int index, const Found & f);
     void attend(const Kind & k, const gpu::Buffer & q, int from, const gpu::Buffer & out, uint32_t heads, int n,
                 const gpu::Buffer & at, bool skip_self);
@@ -107,7 +117,7 @@ private:
     std::unique_ptr<Source> small;       // the drafter, if there is one
     std::unordered_map<std::string, Found> by_name;
     int d, ple, heads, batch;
-    float eps, softcap;
+    float eps;
     std::vector<int> end_tokens;
     const std::vector<std::string> * vocabulary;
     std::vector<bool> sliding;

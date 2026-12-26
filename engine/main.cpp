@@ -1,29 +1,45 @@
+//   gemma MODEL.gguf chat [maths]                             a conversation; `maths` turns on thinking
+//                                                            SEED=n makes its random choices repeatable, GREEDY=1 always takes the likeliest
+//   gemma MODEL.gguf pick COUNT TOKEN_ID...                   COUNT random choices for the one token that follows
 //   gemma MODEL.gguf dump OUTDIR LAYERS BATCH TOKEN_ID...    saves intermediate results for ../test_gemma.py
 //                                                            DUMP_ONLY=l_out saves only names starting with this
 //   gemma MODEL.gguf say COUNT TOKEN_ID...                    continues the prompt by up to COUNT tokens, always the likeliest
 //   gemma MODEL.gguf ids COUNT TOKEN_ID...                    the same, printed as token numbers
 //   gemma MODEL.gguf speed COUNT                              tok/s for COUNT tokens after a one-token prompt
+//   gemma MODEL.gguf encode plain|special                    token numbers for the text on standard input
 //   gemma MODEL.gguf time LAYER                              time for one token with a full window
+#include "chat.h"
 #include "gemma.h"
+#include "sampler.h"
+#include "tokenizer.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <iterator>
 #include <map>
 
 namespace fs = std::filesystem;
 using std::string, std::vector;
 
 static int usage() {
-    fprintf(stderr, "usage: gemma MODEL.gguf say|ids COUNT TOKEN_ID... | speed COUNT | time LAYER | dump OUTDIR LAYERS BATCH TOKEN_ID...\n");
+    fprintf(stderr, "usage: gemma MODEL.gguf chat [maths] | say|ids|pick COUNT TOKEN_ID... | speed COUNT | time LAYER | dump OUTDIR LAYERS BATCH TOKEN_ID...\n");
     return 1;
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 4) return usage();
+    if (argc < 3 || (argc < 4 && string(argv[2]) != "chat")) return usage();
     const string mode = argv[2], kernels = fs::canonical(argv[0]).parent_path() / "kernels.metal";
+
+    if (mode == "encode") {
+        const GGUF file(argv[1]);
+        const string text((std::istreambuf_iterator<char>(std::cin)), {});
+        for (int t : Tokenizer(file).encode(text, string(argv[3]) == "special")) printf("%d\n", t);
+        return 0;
+    }
 
     // KV32=1 keeps the cache in 32-bit floats: slower, for telling a bug from rounding
     const bool kv16 = !getenv("KV32");
@@ -33,6 +49,30 @@ int main(int argc, char ** argv) {
     const int drafts = getenv("DRAFTS") ? atoi(getenv("DRAFTS")) : 0;
     const string drafter = drafts ? (fs::path(argv[1]).parent_path() / "mtp-gemma-4-E2B-it.gguf").string() : "";
     if (drafts < 0 || drafts > Gemma::max_drafts) { fprintf(stderr, "DRAFTS must be 0 to %d\n", Gemma::max_drafts); return 1; }
+    auto sampler = [](const Gemma & model) {
+        Sampler s;
+        s.softcap = model.softcap;
+        s.random.seed(getenv("SEED") ? atoll(getenv("SEED")) : std::random_device()());
+        return s;
+    };
+    if (mode == "chat") {
+        const bool maths = argc > 3 && string(argv[3]) == "maths";
+        if (argc > 4 || (argc > 3 && !maths)) return usage();
+        const int context = 8192;
+        const string small = fs::path(argv[1]).parent_path() / "mtp-gemma-4-E2B-it.gguf";
+        Gemma model(argv[1], kernels, context, 48, kv16, small, true);
+        if (!getenv("GREEDY")) model.choose = sampler(model);
+        return chat(model, Tokenizer(model.file()), context, maths);
+    }
+    if (mode == "pick" && argc >= 5) {
+        vector<int> tokens;
+        for (int i = 4; i < argc; ++i) tokens.push_back(atoi(argv[i]));
+        Gemma model(argv[1], kernels, std::max<int>(1024, tokens.size()), 48, kv16);
+        model.next(tokens);
+        Sampler s = sampler(model);
+        for (int i = 0; i < atoi(argv[3]); ++i) printf("%d\n", s(model.scores(), model.n_words()));
+        return 0;
+    }
     using clock = std::chrono::steady_clock;
     auto since = [](clock::time_point t) { return std::chrono::duration<double, std::milli>(clock::now() - t).count(); };
 
@@ -42,6 +82,7 @@ int main(int argc, char ** argv) {
         for (int i = 4; i < argc; ++i) tokens.push_back(atoi(argv[i]));
         Gemma model(argv[1], kernels, std::max<int>(8192, tokens.size() + 1), 48, kv16, drafter);
         model.overlap = !serial;
+        if (getenv("SEED")) model.choose = sampler(model);           // SEED=n picks at random, repeatably
         std::ofstream scores;
         if (const char * f = getenv("SCORES")) scores.open(f, std::ios::binary);
         const size_t prompt = tokens.size();

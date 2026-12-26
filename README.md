@@ -14,7 +14,7 @@ Tokens per second after the first token, temperature 0, alternating runs. Both u
 | No drafting | **39.8** | 36.5 | 1.09x |
 
 MacBook Air M1, 7 GPU cores, macOS 27.2.1, llama.cpp build 13368, 26 Dec 2026. Drafting: 3 prompts, twice, 256 tokens each;
-2 drafts for chat and 4 for maths, against llama.cpp's 3 and 4. No drafting: 8 pairs against `llama-bench`.
+2 drafts for chat and 4 for maths, against llama.cpp's 3 and 4. A second race later that day gave 1.59x and 1.44x. No drafting: 8 pairs against `llama-bench`.
 A copy of llama.cpp that I patched with a faster 2-3 row kernel reached 47.9 and 66.8, still 1.37x and 1.34x behind.
 Other Macs, models and settings were not tested.
 
@@ -41,19 +41,23 @@ Every stage is checked against a slower one that is easier to trust: llama.cpp, 
 - The GPU version matches `gemma.py` to about 1e-5 with a 32-bit cache, and about 1e-3 with the 16-bit one it normally uses.
 - All 860 drafted tokens in `check_text.py` runs were the ones `gemma.py` finds likeliest.
 
+- The tokenizer gives the same tokens as llama.cpp on about 194,000 tokens of code, prose, emoji and random text.
+- With the same random seed, the text is the same with and without drafting. The chat format matches Gemma's own template.
+
 ## Use
-You need an Apple Silicon Mac, Xcode's command line tools, `llama-tokenize` (`brew install llama.cpp`), and these two files from
+You need an Apple Silicon Mac, Xcode's command line tools, and these two files from
 [unsloth/gemma-4-E2B-it-qat-GGUF](https://huggingface.co/unsloth/gemma-4-E2B-it-qat-GGUF), in one folder:
 `gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf` and `mtp-gemma-4-E2B-it.gguf`.
 
 ```
 cd engine && make
-MODEL=/path/to/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf
-IDS=$(llama-tokenize -m $MODEL --ids --log-disable -p $'<|turn>user\nWhy is the sky blue?<turn|>\n<|turn>model\n' | tr -d '[],')
-DRAFTS=2 ./gemma $MODEL say 200 $(echo $IDS)
+./gemma /path/to/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf chat          # or: chat maths, which turns on thinking
 ```
 
-It always picks the likeliest token. There is no tokenizer, sampling or chat window yet.
+It is a chat in the terminal that remembers up to 8192 tokens. There is no web page, API, or image and audio input.
+It picks tokens at random with the model's recommended settings (top-k 64, top-p 0.95, temperature 1), which makes
+chat a little slower than in the table: about 60 tokens per second in one test. The checks also need llama.cpp
+(`brew install llama.cpp`) and Python with NumPy and Jinja2.
 
 ## Where to start reading
 | File | What it is |
@@ -62,6 +66,7 @@ It always picks the likeliest token. There is no tokenizer, sampling or chat win
 | `gemma.py`, `drafter.py` | The model and the drafter in NumPy |
 | `engine/kernels.metal` | The GPU code |
 | `engine/gemma.cpp` | The forward pass, cache and drafting |
+| `engine/tokenizer.cpp`, `engine/sampler.h`, `engine/chat.cpp` | Text to tokens, picking a token, the conversation |
 | `engine/race.py` | The benchmark against llama.cpp |
 | `metal-proto/` | The experiment behind the 2-3 token multiply |
 
