@@ -1,0 +1,16 @@
+# models and other people's work
+*.gguf
+*.pdf
+llama.cpp-patched/
+inference-optimisation-skill/
+# private notes and raw logs
+CLAUDE.md
+decode-tuning/
+# built files
+engine/build/
+engine/gemma
+engine/bench
+metal-proto/bench
+metal-proto/ops.json
+__pycache__/
+.DS_Store
