@@ -9,13 +9,15 @@ Tokens per second after the first token, temperature 0, alternating runs. Both u
 
 | | This engine | llama.cpp | |
 |---|---|---|---|
-| Chat, drafting | **61.9** | 41.4 | 1.50x |
-| Maths with thinking, drafting | **84.7** | 62.3 | 1.36x |
+| Chat, drafting | **57.0** | 41.3 | 1.38x |
+| Maths with thinking, drafting | **106.0** | 64.3 | 1.65x |
 | No drafting | **39.8** | 36.5 | 1.09x |
 
 MacBook Air M1, 7 GPU cores, macOS 27.2.1, llama.cpp build 13368, 26 Dec 2026. Drafting: 3 prompts, twice, 256 tokens each;
-2 drafts for chat and 4 for maths, against llama.cpp's 3 and 4. A second race later that day gave 1.59x and 1.44x. No drafting: 8 pairs against `llama-bench`.
-A copy of llama.cpp that I patched with a faster 2-3 row kernel reached 47.9 and 66.8, still 1.37x and 1.34x behind.
+2 drafts for chat and 6 for maths, against llama.cpp's 3 and 6. With 4 drafts for llama.cpp, maths was 1.73x.
+The Mac slows down as it heats up, and the lead changes with it: two earlier chat races gave 1.50x and 1.59x.
+No drafting: 8 pairs against `llama-bench`.
+A copy of llama.cpp that I patched with a faster 2-3 row kernel is closer: 1.26x behind in chat (1.37x earlier) and 1.48x in maths.
 Other Macs, models and settings were not tested.
 
 Reading a prompt, in tokens per second (medians of alternating runs against `llama-bench`, with some background activity on the Mac):
@@ -37,6 +39,8 @@ Drafting gets past that. A small model guesses the next few tokens, and the big 
 of the weights. That only pays if checking 3 tokens costs little more than 1:
 
 - **A multiply for 2-3 tokens** unpacks each weight once and uses it for every token. llama.cpp does the arithmetic of 8.
+- **A multiply for 4-8 tokens** works on 32 matrix rows at a time, so each token value it loads is used more often. That cut
+  a pass over the matrices from 38 to 32 ms, whether for 4 tokens or 8, which makes 6 guesses worth it for maths.
 - **Drafting without the CPU.** The GPU picks each guess and looks up its embedding itself, so a round is two passes.
 - **Work prepared ahead.** The CPU writes the next pass's commands while the GPU runs the current one.
 - **A 16-bit cache and merged small kernels** save about 0.7 ms per token.

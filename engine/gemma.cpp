@@ -110,7 +110,7 @@ Gemma::Gemma(const string & model, const string & kernels, int context, int batc
 
     size_t wide = 0;                     // the widest MLP
     for (int i = 0; i < n_layers; ++i) wide = std::max(wide, tensor("blk." + to_string(i) + ".ffn_gate").rows());
-    auto rows = [&](size_t width) { return gpu::alloc((batch + 7) * width * 4); };      // 7 spare rows for mul_tiles
+    auto rows = [&](size_t width) { return gpu::alloc(batch * width * 4); };
     x = rows(d); h = rows(d); a = rows(std::max<size_t>(wide, ple * n_layers)); b = rows(wide);
     q = rows(heads * kinds[0].head); k = rows(kinds[0].head); v = rows(kinds[0].head);
     per_layer = rows(ple * n_layers);
@@ -176,23 +176,18 @@ bool Gemma::start(const gpu::Kernel & k) {
 
 void Gemma::mul(const string & name, const gpu::Buffer & in, const gpu::Buffer & out, int n, size_t in_row, size_t out_floats) {
     const auto & t = tensor(name);
-    need(t.type == 2 && t.rows() % 16 == 0, name + " has an unexpected type or shape");
+    need(t.type == 2 && t.rows() % 32 == 0, name + " has an unexpected type or shape");
     for (int done = 0; done < n;) {      // as many tokens as possible share one read of the weights
         const int left = n - done, r = std::min(left, 32);
         const uint32_t args[] = {uint32_t(t.rows()), uint32_t(t.cols()), uint32_t(r)};
         const size_t from = (in_row + done) * t.cols() * 4, to = (out_floats + done * t.rows()) * 4;
         pass->use(r > 8 ? mul_many : r > 3 ? mul_tiles : mul_kernels[r]);
-        if (r > 8) {
-            pass->scratch(0, 4 * 8 * 32 * 8);
-        } else if (r > 3) {
-            need(in.size >= from + 8 * t.cols() * 4, name + " does not fit mul_tiles");
-            pass->scratch(0, 4 * 64 * 8);
-        }
+        if (r > 3) pass->scratch(0, 4 * (r > 8 ? 8 : 4) * 32 * 8);       // 4 SIMD groups x tiles x lanes x 2 floats
         pass->bytes(0, args, sizeof args);
         bind(1, find(name));
         pass->buffer(2, in, from);
         pass->buffer(3, out, to);
-        pass->dispatch(t.rows() / 16, 128);
+        pass->dispatch(t.rows() / (r > 3 && r <= 8 ? 32 : 16), 128);
         done += r;
     }
 }
