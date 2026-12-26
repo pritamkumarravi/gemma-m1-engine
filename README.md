@@ -18,7 +18,16 @@ MacBook Air M1, 7 GPU cores, macOS 27.2.1, llama.cpp build 13368, 26 Dec 2026. D
 A copy of llama.cpp that I patched with a faster 2-3 row kernel reached 47.9 and 66.8, still 1.37x and 1.34x behind.
 Other Macs, models and settings were not tested.
 
-**llama.cpp is still faster at reading prompts:** 1121 against about 713 tokens per second.
+Reading a prompt, in tokens per second (medians of alternating runs against `llama-bench`, with some background activity on the Mac):
+
+| Prompt length | This engine | llama.cpp | | Pairs won |
+|---|---|---|---|---|
+| 128 | 707 | **804** | 0.89x | 3 of 12 |
+| 512 | 1089 | 1103 | 0.98x, a tie | 4 of 12 |
+| 1024 | **1106** | 1060 | 1.05x | 12 of 12 |
+| 4096 | **956** | 788 | 1.21x | 6 of 6 |
+
+This engine's time also includes picking the first new token.
 
 ## Why it is faster
 Writing a token means reading 1.283 GB of weights. This Mac's GPU reads 58.4 GB/s, so that takes at least 22 ms:
@@ -72,8 +81,8 @@ chat a little slower than in the table: about 60 tokens per second in one test. 
 
 ## Credits
 Written with Claude Code. The model is Google's [Gemma 4](https://arxiv.org/abs/2607.02770), quantised by Unsloth.
-[llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) is the reference and the opponent. `mul_tiles` in `engine/kernels.metal` uses
-its method for 4-8 tokens, and `metal-proto/third_party/` holds a few of its files, with their licence.
+[llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) is the reference and the opponent. `mul_tiles` and `mul_many` in `engine/kernels.metal` use
+its method for 4-32 tokens, and `metal-proto/third_party/` holds a few of its files, with their licence.
 
 ## Licence
 MIT, see `LICENSE`. The llama.cpp files keep their own MIT licence and copyright.

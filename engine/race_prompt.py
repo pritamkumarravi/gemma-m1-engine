@@ -6,6 +6,7 @@ Ours includes reading the last token through all 35 layers and picking the next 
 for the first token. llama-bench times its own prompt test, after a warm-up. Ours warms up once too.
 """
 import json
+import random
 import re
 import statistics as st
 import subprocess
@@ -35,5 +36,7 @@ ratios, a, b = [], [], []
 for i in range(pairs):
     got = {f: f() for f in ([ours, theirs] if i % 2 else [theirs, ours])}
     a.append(got[ours]), b.append(got[theirs]), ratios.append(got[ours] / got[theirs])
-print(f"{n} tokens: ours {st.mean(a):.0f}, llama-bench {st.mean(b):.0f} tok/s, {st.mean(ratios):.2f}x "
-      f"({min(ratios):.2f} to {max(ratios):.2f}), won {sum(r > 1 for r in ratios)} of {pairs}")
+random.seed(1)
+boot = sorted(st.median(random.choices(ratios, k=pairs)) for _ in range(10000))
+print(f"{n} tokens: ours {st.median(a):.0f}, llama-bench {st.median(b):.0f} tok/s, {st.median(ratios):.2f}x "
+      f"(95% range {boot[250]:.2f} to {boot[9750]:.2f}), won {sum(r > 1 for r in ratios)} of {pairs}; medians", flush=True)
