@@ -20,16 +20,20 @@ No drafting: 8 pairs against `llama-bench`.
 A copy of llama.cpp that I patched with a faster 2-3 row kernel is closer: 1.26x behind in chat (1.37x earlier) and 1.48x in maths.
 Other Macs, models and settings were not tested.
 
-Reading a prompt, in tokens per second (medians of alternating runs against `llama-bench`, with some background activity on the Mac):
+Reading a prompt, in tokens per second (medians of alternating runs against `llama-bench`, 27 Dec 2026, with a browser open):
 
 | Prompt length | This engine | llama.cpp | | Pairs won |
 |---|---|---|---|---|
-| 128 | 707 | **804** | 0.89x | 3 of 12 |
-| 512 | 1089 | 1103 | 0.98x, a tie | 4 of 12 |
-| 1024 | **1106** | 1060 | 1.05x | 12 of 12 |
-| 4096 | **956** | 788 | 1.21x | 6 of 6 |
+| 128 | 637 | **789** | 0.81x | 0 of 12 |
+| 512 | **880** | 865 | 1.05x | 11 of 12 |
+| 1024 | **947** | 859 | 1.12x | 12 of 12 |
+| 4096 | **788** | 689 | 1.13x | 6 of 6 |
 
-This engine's time also includes picking the first new token.
+This engine's time also includes picking the first new token. The browser slowed both down: a day earlier, before the last change to
+attention, the four lengths gave 707, 1089, 1106 and 956 against 804, 1103, 1060 and 788 (0.89x, 0.98x, 1.05x, 1.21x).
+
+Long chats: with about 7,500 tokens in the chat, sharing one read of the cache between the attention heads made writing 1.17x faster
+with 2 guesses and 1.32x with 6, compared with this engine before that change. Short chats stayed the same. The table at the top is from before it.
 
 ## Why it is faster
 Writing a token means reading 1.283 GB of weights. This Mac's GPU reads 58.4 GB/s, so that takes at least 22 ms:
@@ -43,6 +47,8 @@ of the weights. That only pays if checking 3 tokens costs little more than 1:
   a pass over the matrices from 38 to 32 ms, whether for 4 tokens or 8, which makes 6 guesses worth it for maths.
 - **Drafting without the CPU.** The GPU picks each guess and looks up its embedding itself, so a round is two passes.
 - **Work prepared ahead.** The CPU writes the next pass's commands while the GPU runs the current one.
+- **Attention that shares its reads.** All 8 heads use one read of the cache, split into 7 parts, one per GPU core. With 2 guesses,
+  a round now takes about as long at 7,500 tokens as at 100; with 6 it still grows, from 46 to 55 ms.
 - **A 16-bit cache and merged small kernels** save about 0.7 ms per token.
 
 A round with 2 guesses takes about 31 ms, against 25 ms for a single token.
