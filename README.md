@@ -73,7 +73,17 @@ cd engine && make
 ./gemma /path/to/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf chat          # or: chat maths, which turns on thinking
 ```
 
-It is a chat in the terminal that remembers up to 8192 tokens. There is no web page, API, or image and audio input.
+It is a chat in the terminal that remembers up to 8192 tokens. For the same in your browser, with llama.cpp's chat page:
+
+```
+./get_page.sh                                                      # once: copies the page out of your installed llama.cpp
+./gemma /path/to/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf chat web       # opens http://localhost:9932
+```
+
+Only this Mac can reach it. Other programs can use it too: it answers `/v1/chat/completions` in the usual OpenAI format, one
+answer at a time, with `temperature`, `top_k`, `top_p`, `seed` and `max_tokens`. Other sampling settings are ignored, and there are
+no tools, images or audio. Tested with the page of build 13368.
+
 It picks tokens at random with the model's recommended settings (top-k 64, top-p 0.95, temperature 1), which makes
 chat a little slower than in the table: about 60 tokens per second in one test. The checks also need llama.cpp
 (`brew install llama.cpp`) and Python with NumPy and Jinja2.
@@ -86,6 +96,7 @@ chat a little slower than in the table: about 60 tokens per second in one test. 
 | `engine/kernels.metal` | The GPU code |
 | `engine/gemma.cpp` | The forward pass, cache and drafting |
 | `engine/tokenizer.cpp`, `engine/sampler.h`, `engine/chat.cpp` | Text to tokens, picking a token, the conversation |
+| `engine/server.mm` | The web server |
 | `engine/race.py` | The benchmark against llama.cpp |
 | `metal-proto/` | The experiment behind the 2-3 token multiply |
 

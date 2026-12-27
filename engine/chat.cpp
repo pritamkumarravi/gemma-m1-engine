@@ -44,6 +44,19 @@ static bool read_question(string & text) {
     return true;
 }
 
+size_t whole_characters(const string & s) {
+    for (size_t back = 1; back <= 3 && back <= s.size(); ++back) {
+        const unsigned char c = s[s.size() - back];
+        if (c < 0x80) break;
+        if (c >= 0xC0) {                         // the start of a character of `need` bytes
+            const size_t need = c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+            if (need > back) return s.size() - back;
+            break;
+        }
+    }
+    return s.size();
+}
+
 // Prints text as it comes. A character can be spread over several tokens, so incomplete ones wait.
 struct Printer {
     bool colour = isatty(STDOUT_FILENO), dim = false, started = false;
@@ -56,16 +69,7 @@ struct Printer {
     void add(const string & s) {
         waiting += s;
         if (!started) waiting.erase(0, waiting.find_first_not_of(" \n"));   // no blank lines before the text
-        size_t whole = waiting.size();
-        for (size_t back = 1; back <= 3 && back <= waiting.size(); ++back) {
-            const unsigned char c = waiting[waiting.size() - back];
-            if (c < 0x80) break;
-            if (c >= 0xC0) {                     // the start of a character of `need` bytes
-                const size_t need = c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
-                if (need > back) whole -= back;
-                break;
-            }
-        }
+        const size_t whole = whole_characters(waiting);
         started |= whole > 0;
         fwrite(waiting.data(), 1, whole, stdout);
         waiting.erase(0, whole);

@@ -10,6 +10,7 @@ decode-tuning/
 engine/build/
 engine/gemma
 engine/bench
+engine/web/
 metal-proto/bench
 metal-proto/ops.json
 __pycache__/

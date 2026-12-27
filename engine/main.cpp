@@ -1,4 +1,4 @@
-//   gemma MODEL.gguf chat [maths]                             a conversation; `maths` turns on thinking
+//   gemma MODEL.gguf chat [web] [maths]                       a conversation; `web`: in the browser; `maths`: with thinking
 //                                                            SEED=n makes its random choices repeatable, GREEDY=1 always takes the likeliest
 //   gemma MODEL.gguf pick COUNT TOKEN_ID...                   COUNT random choices for the one token that follows
 //   gemma MODEL.gguf dump OUTDIR LAYERS BATCH TOKEN_ID...    saves intermediate results for ../test_gemma.py
@@ -9,6 +9,7 @@
 //   gemma MODEL.gguf encode plain|special                    token numbers for the text on standard input
 //   gemma MODEL.gguf time LAYER                              time for one token with a full window
 #include "chat.h"
+#include "server.h"
 #include "gemma.h"
 #include "sampler.h"
 #include "tokenizer.h"
@@ -26,7 +27,7 @@ namespace fs = std::filesystem;
 using std::string, std::vector;
 
 static int usage() {
-    fprintf(stderr, "usage: gemma MODEL.gguf chat [maths] | say|ids|pick COUNT TOKEN_ID... | speed COUNT | time LAYER | dump OUTDIR LAYERS BATCH TOKEN_ID...\n");
+    fprintf(stderr, "usage: gemma MODEL.gguf chat [web] [maths] | say|ids|pick COUNT TOKEN_ID... | speed COUNT | time LAYER | dump OUTDIR LAYERS BATCH TOKEN_ID...\n");
     return 1;
 }
 
@@ -57,13 +58,18 @@ int main(int argc, char ** argv) {
         return s;
     };
     if (mode == "chat") {
-        const bool maths = argc > 3 && string(argv[3]) == "maths";
-        if (argc > 4 || (argc > 3 && !maths)) return usage();
+        bool maths = false, web = false;
+        for (int i = 3; i < argc; ++i) {
+            const string word = argv[i];
+            if (word == "maths") maths = true; else if (word == "web") web = true; else return usage();
+        }
         const int context = 8192;
         const string small = fs::path(argv[1]).parent_path() / "mtp-gemma-4-E2B-it.gguf";
         Gemma model(argv[1], kernels, context, batch, kv16, small, true);
         if (!getenv("GREEDY")) model.choose = sampler(model);
-        return chat(model, Tokenizer(model.file()), context, maths);
+        const Tokenizer tokenizer(model.file());
+        if (web) return serve(model, tokenizer, context, maths, fs::path(kernels).parent_path() / "web", getenv("PORT") ? atoi(getenv("PORT")) : 9932);
+        return chat(model, tokenizer, context, maths);
     }
     if (mode == "pick" && argc >= 5) {
         vector<int> tokens;
