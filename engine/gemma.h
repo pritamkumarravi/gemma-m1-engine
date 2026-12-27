@@ -37,7 +37,9 @@ public:
     // The same text, several tokens at a time. `last` is the newest token, not yet read. The small drafter
     // guesses the next `drafts` tokens; the main model then reads them all in one pass and keeps the ones
     // it would have picked itself, plus one of its own. Follows a call of `next` or of itself.
-    std::vector<int> next_few(int last, int drafts);
+    // Without `drafts` it adapts: `many_drafts` while the guesses land, as in maths and code, else `few_drafts`.
+    std::vector<int> next_few(int last, int drafts = 0);
+    static constexpr int few_drafts = 2, many_drafts = 6;
 
     // The drafter's guesses for what follows `last`.
     std::vector<int> draft(int last, int drafts);
@@ -61,7 +63,7 @@ public:
     int n_layers, n_own_kv;
     bool overlap = true;                 // let independent kernels run at the same time
     double gpu_ms = 0;                   // total so far, from `next`
-    int rounds = 0, accepted = 0;        // from `next_few`
+    int rounds = 0, guessed = 0, accepted = 0;                   // from `next_few`
     int seen = 0;                        // tokens in the cache, which is also the next position
     Note note;
 
@@ -136,6 +138,8 @@ private:
     std::unique_ptr<gpu::Pass> pass;     // the one being written
     std::unique_ptr<gpu::Pass> ahead, ahead_draft;                // written early, while the GPU was busy
     int ahead_rows = 0, ahead_drafts = 0;                         // and what they are for
+    int planned = few_drafts;                                     // guesses in the next round
+    double landed = 0, tried = 0;                                 // recent guesses; older ones count less and less
     int position = 0;                    // of the first token in the pass
     int final_row = 0;                   // the row of h with the final vector of the newest token read
     gpu::Buffer zero, where;             // positions for the kernels: always 0, and `position`

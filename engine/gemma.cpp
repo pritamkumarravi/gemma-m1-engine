@@ -444,13 +444,14 @@ double Gemma::forward(const vector<int> & tokens, int layers, int score_rows) {
     // The commands are the same for every token and position. So write the next passes now, while the
     // GPU is busy, instead of keeping it waiting later.
     if (writing) {
-        encode(n, layers, n);
+        const int rows = small && n > 1 ? planned + 1 : n;
+        encode(rows, layers, rows);
         ahead = std::move(pass);
-        ahead_rows = n;
-        if (small && n > 1) {
-            encode_draft(n - 1);
+        ahead_rows = rows;
+        if (rows > 1) {
+            encode_draft(planned);
             ahead_draft = std::move(pass);
-            ahead_drafts = n - 1;
+            ahead_drafts = planned;
         }
     }
     spent += running->finish();
@@ -512,6 +513,8 @@ void Gemma::read(const vector<int> & tokens) {
 
 int Gemma::next(const vector<int> & tokens) {
     need(!tokens.empty(), "no tokens");
+    planned = few_drafts;                // a new text: start carefully, as if 3 of 5 guesses had landed
+    landed = 3, tried = 5;
     if (tokens.size() == 1) gpu_ms += forward(tokens, n_layers, 1); else read(tokens);
     // The model also squashes its scores with softcap * tanh(score / softcap). That keeps their order,
     // so it cannot change which one is largest.
@@ -651,6 +654,11 @@ vector<int> Gemma::draft(int last, int drafts) {
 }
 
 vector<int> Gemma::next_few(int last, int drafts) {
+    // Six guesses cost about 1.3 times as much time as two. That pays off when more than about 65% of them land.
+    // The choice is for the round after this one, because its commands are written while this one runs.
+    const bool adapt = !drafts;
+    if (adapt) drafts = planned;
+    planned = !adapt ? drafts : landed > 0.65 * tried ? many_drafts : few_drafts;
     need(drafts < batch, "too many drafts");                    // the sliding cache keeps `batch` spare rows
     const vector<int> guesses = draft(last, drafts);
     vector<int> read = {last};
@@ -667,7 +675,10 @@ vector<int> Gemma::next_few(int last, int drafts) {
     seen -= drafts - right;              // forget the wrong guesses; the next pass writes over them
     final_row = right;
     ++rounds;
+    guessed += drafts;
     accepted += right;
+    landed = 0.97 * landed + right;
+    tried = 0.97 * tried + right + (right < drafts);             // guesses after the first wrong one say nothing
     return made;
 }
 

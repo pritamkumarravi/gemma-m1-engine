@@ -45,6 +45,8 @@ of the weights. That only pays if checking 3 tokens costs little more than 1:
 - **A multiply for 2-3 tokens** unpacks each weight once and uses it for every token. llama.cpp does the arithmetic of 8.
 - **A multiply for 4-8 tokens** works on 32 matrix rows at a time, so each token value it loads is used more often. That cut
   a pass over the matrices from 38 to 32 ms, whether for 4 tokens or 8, which makes 6 guesses worth it for maths.
+- **As many guesses as pay off.** The chats make 6 guesses a round while more than 65% of recent ones are right, as in maths and code,
+  and 2 otherwise. The text is the same either way. The races above used fixed numbers.
 - **Drafting without the CPU.** The GPU picks each guess and looks up its embedding itself, so a round is two passes.
 - **Work prepared ahead.** The CPU writes the next pass's commands while the GPU runs the current one.
 - **Attention that shares its reads.** All 8 heads use one read of the cache, split into 7 parts, one per GPU core. With 2 guesses,

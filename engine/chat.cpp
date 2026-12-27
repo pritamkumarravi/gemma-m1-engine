@@ -137,7 +137,6 @@ int chat(Gemma & model, const Tokenizer & tokenizer, int context, bool maths, do
 
         stop = 0;
         sigaction(SIGINT, &act, &normal);
-        const int drafts = maths ? 6 : 2;
         const auto began = clock::now();
         vector<int> fresh = {model.next({all.begin() + same, all.end()})}, answer, shown;
         const double wait = std::chrono::duration<double>(clock::now() - began).count();
@@ -158,10 +157,10 @@ int chat(Gemma & model, const Tokenizer & tokenizer, int context, bool maths, do
                     out.add(model.text(token));
                 }
             }
-            full = model.seen + drafts + 1 >= context;
+            full = model.seen + model.many_drafts + 1 >= context;
             if (done || stop || full) break;
             const int last = fresh.back();
-            fresh = model.next_few(last, drafts);
+            fresh = model.next_few(last);
             cached.push_back(last);
             cached.insert(cached.end(), fresh.begin(), fresh.end() - 1);
         }

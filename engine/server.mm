@@ -356,7 +356,6 @@ private:
         progress();
 
         const int channel = tokenizer.id("<|channel>"), channel_end = tokenizer.id("<channel|>"), tool = tokenizer.id("<|tool_response>");
-        const int drafts = think ? 6 : 2;
         const auto first = Clock::now();
         string waiting, shown, thoughts;         // text not sent yet; everything sent so far
         bool thinking = false, heading = false, done = false, full = false;
@@ -390,7 +389,7 @@ private:
             }
             writing = ms_since(first);
             flush(false);
-            full |= model.seen + drafts + 2 >= context;
+            full |= model.seen + model.many_drafts + 2 >= context;
             if (done || full || stop || c.gone()) break;
             const int last = fresh.back();
             if (thinking && (enough_thinking || (budget >= 0 && thought >= budget))) {
@@ -399,7 +398,7 @@ private:
                 cached.insert(cached.end(), {last, channel_end});
                 continue;
             }
-            fresh = model.next_few(last, drafts);
+            fresh = model.next_few(last);
             cached.push_back(last);
             cached.insert(cached.end(), fresh.begin(), fresh.end() - 1);
         }

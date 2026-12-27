@@ -47,8 +47,9 @@ int main(int argc, char ** argv) {
     const bool kv16 = !getenv("KV32");
     // SERIAL=1 runs one kernel at a time; SCORES=file saves every score, to compare the two (check_overlap.sh)
     const bool serial = getenv("SERIAL");
-    // DRAFTS=n guesses n tokens ahead with the drafter, which is in the same folder as the model
-    const int drafts = getenv("DRAFTS") ? atoi(getenv("DRAFTS")) : 0;
+    // DRAFTS=n guesses n tokens ahead with the drafter, DRAFTS=auto as many as pay off; it is in the same folder as the model
+    const bool adapt = getenv("DRAFTS") && string(getenv("DRAFTS")) == "auto";
+    const int drafts = adapt ? Gemma::many_drafts : getenv("DRAFTS") ? atoi(getenv("DRAFTS")) : 0;
     const string drafter = drafts ? (fs::path(argv[1]).parent_path() / "mtp-gemma-4-E2B-it.gguf").string() : "";
     if (drafts < 0 || drafts > Gemma::max_drafts) { fprintf(stderr, "DRAFTS must be 0 to %d\n", Gemma::max_drafts); return 1; }
     const int batch = getenv("BATCH") ? atoi(getenv("BATCH")) : 128;          // most prompt tokens in one pass
@@ -100,7 +101,7 @@ int main(int argc, char ** argv) {
         bool done = false;
         while (!done && made < count && model.seen + drafts < 8192) {
             const auto t = clock::now();
-            const vector<int> fresh = made && drafts ? model.next_few(tokens[0], drafts) : vector<int>{model.next(tokens)};
+            const vector<int> fresh = made && drafts ? model.next_few(tokens[0], adapt ? 0 : drafts) : vector<int>{model.next(tokens)};
             (made ? rest : first) += since(t);
             if (scores.is_open()) scores.write(reinterpret_cast<const char *>(model.scores()), model.n_words() * 4);
             for (int token : fresh) {
@@ -113,7 +114,7 @@ int main(int argc, char ** argv) {
         }
         printf("\n");
         fprintf(stderr, "prompt: %zu tokens in %.0f ms; then %.1f tok/s", prompt, first, made > 1 ? 1000 * (made - 1) / rest : 0);
-        if (model.rounds) fprintf(stderr, "; %d of %d drafts accepted, %.1f ms a round", model.accepted, model.rounds * drafts, rest / model.rounds);
+        if (model.rounds) fprintf(stderr, "; %d of %d drafts accepted, %.1f ms a round", model.accepted, model.guessed, rest / model.rounds);
         fprintf(stderr, "\n");
         return 0;
     }
