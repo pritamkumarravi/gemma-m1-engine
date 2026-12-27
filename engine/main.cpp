@@ -1,5 +1,6 @@
 //   gemma MODEL.gguf chat [web] [maths]                       a conversation; `web`: in the browser; `maths`: with thinking
 //                                                            SEED=n makes its random choices repeatable, GREEDY=1 always takes the likeliest
+//                                                            HOLD=n keeps the model in memory for n seconds after an answer (180)
 //   gemma MODEL.gguf pick COUNT TOKEN_ID...                   COUNT random choices for the one token that follows
 //   gemma MODEL.gguf dump OUTDIR LAYERS BATCH TOKEN_ID...    saves intermediate results for ../test_gemma.py
 //                                                            DUMP_ONLY=l_out saves only names starting with this
@@ -68,8 +69,9 @@ int main(int argc, char ** argv) {
         Gemma model(argv[1], kernels, context, batch, kv16, small, true);
         if (!getenv("GREEDY")) model.choose = sampler(model);
         const Tokenizer tokenizer(model.file());
-        if (web) return serve(model, tokenizer, context, maths, fs::path(kernels).parent_path() / "web", getenv("PORT") ? atoi(getenv("PORT")) : 9932);
-        return chat(model, tokenizer, context, maths);
+        const double hold = getenv("HOLD") ? atof(getenv("HOLD")) : 180;
+        if (web) return serve(model, tokenizer, context, maths, hold, fs::path(kernels).parent_path() / "web", getenv("PORT") ? atoi(getenv("PORT")) : 9932);
+        return chat(model, tokenizer, context, maths, hold);
     }
     if (mode == "pick" && argc >= 5) {
         vector<int> tokens;

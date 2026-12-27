@@ -122,8 +122,8 @@ struct Connection {
 
 class Server {
 public:
-    Server(Gemma & m, const Tokenizer & t, int c, bool think, const string & folder)
-        : model(m), tokenizer(t), context(c), maths(think), page(fs::canonical(folder)) {}
+    Server(Gemma & m, const Tokenizer & t, int c, bool think, double seconds, const string & folder)
+        : model(m), tokenizer(t), context(c), maths(think), hold(seconds), page(fs::canonical(folder)) {}
 
     void handle(int fd) {
         Connection c{fd};
@@ -153,6 +153,7 @@ private:
     const Tokenizer & tokenizer;
     const int context;
     const bool maths;                            // think unless the page says otherwise
+    const double hold;                           // seconds to keep the model in memory after an answer
     const fs::path page;
     NSString * const title = @"gemma-4-E2B-it-qat-UD-Q4_K_XL";
 
@@ -304,7 +305,7 @@ private:
             stop = enough_thinking = false;
             busy = true;
         }
-        struct Done { std::atomic<bool> & b; ~Done() { b = false; } } finished{busy};
+        struct Done { Server & s; ~Done() { s.busy = false; gpu::hold(s.hold); } } finished{*this};
 
         // go back to where the cache and the conversation part; at least one token must be read again
         size_t same = 0;
@@ -428,7 +429,7 @@ private:
     }
 };
 
-int serve(Gemma & model, const Tokenizer & tokenizer, int context, bool maths, const string & page, int port) {
+int serve(Gemma & model, const Tokenizer & tokenizer, int context, bool maths, double hold, const string & page, int port) {
     if (!fs::exists(fs::path(page) / "index.html")) {
         fprintf(stderr, "The chat page is missing. Copy it from your llama.cpp once, with: %s\n", (fs::path(page).parent_path() / "get_page.sh").c_str());
         return 1;
@@ -446,7 +447,8 @@ int serve(Gemma & model, const Tokenizer & tokenizer, int context, bool maths, c
     }
     model.next({2, 818, 5279});                  // warm-up: brings the weights into memory before the first question
     model.rewind(0);
-    static Server server(model, tokenizer, context, maths, page);        // outlives the threads
+    static Server server(model, tokenizer, context, maths, hold, page);
+    gpu::hold(hold);        // outlives the threads
     const string address = "http://localhost:" + std::to_string(port);
     printf("Gemma 4 E2B%s at %s. Ctrl-C stops it.\n", maths ? ", thinking" : "", address.c_str());
     fflush(stdout);

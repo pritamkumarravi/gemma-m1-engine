@@ -15,6 +15,11 @@ struct Constant { int index; enum Type { Short, Int, Bool } type; int value; }; 
 
 Buffer alloc(size_t size);
 Buffer wrap(void * data, size_t size);              // no copy; both must be multiples of the page size
+
+// Keep all buffers in memory for this long from now; a new call replaces the time left, and 0 lets go. Otherwise macOS
+// takes the memory of an idle GPU back within seconds, and the next pass waits while the weights are read from disk again.
+void hold(double seconds);
+
 Library compile(const std::string & source, const std::map<std::string, int> & macros = {});
 Kernel kernel(Library library, const std::string & name, const std::vector<Constant> & constants = {});
 

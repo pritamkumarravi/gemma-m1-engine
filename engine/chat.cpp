@@ -78,7 +78,7 @@ struct Printer {
     void end() { fwrite(waiting.data(), 1, waiting.size(), stdout); waiting.clear(); style(false); started = false; }
 };
 
-int chat(Gemma & model, const Tokenizer & tokenizer, int context, bool maths) {
+int chat(Gemma & model, const Tokenizer & tokenizer, int context, bool maths, double hold) {
     using clock = std::chrono::steady_clock;
     const int turn = tokenizer.id("<|turn>"), turn_end = tokenizer.id("<turn|>"), channel = tokenizer.id("<|channel>"),
               channel_end = tokenizer.id("<channel|>"), tool = tokenizer.id("<|tool_response>");
@@ -99,6 +99,7 @@ int chat(Gemma & model, const Tokenizer & tokenizer, int context, bool maths) {
 
     if (person) printf("Gemma 4 E2B%s. /new starts over, /maths turns thinking on or off, /exit leaves. Ctrl-C stops an answer.\n"
                        "For several lines, put \"\"\" before and after.\n", maths ? ", thinking" : "");
+    gpu::hold(hold);                             // also reads the weights while the first question is typed
     for (string text; read_question(text);) {
         if (text.empty()) continue;
         if (text == "/exit" || text == "/quit") break;
@@ -166,6 +167,7 @@ int chat(Gemma & model, const Tokenizer & tokenizer, int context, bool maths) {
         }
         const double writing = std::chrono::duration<double>(clock::now() - first).count();
         sigaction(SIGINT, &normal, nullptr);
+        gpu::hold(hold);
         out.end();
         printf("\n");
         if (full) printf("(stopped: no room left)\n");

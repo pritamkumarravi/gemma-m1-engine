@@ -88,6 +88,9 @@ It picks tokens at random with the model's recommended settings (top-k 64, top-p
 chat a little slower than in the table: about 60 tokens per second in one test. The checks also need llama.cpp
 (`brew install llama.cpp`) and Python with NumPy and Jinja2.
 
+Both chats keep the model in memory for 3 minutes after an answer, about 1.4 GB, so that the next one starts at once. Otherwise
+macOS takes that memory back within seconds and the first word takes 1 to 1.5 seconds. `HOLD=n` sets another number of seconds.
+
 ## Where to start reading
 | File | What it is |
 |---|---|

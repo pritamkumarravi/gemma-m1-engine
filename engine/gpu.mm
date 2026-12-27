@@ -1,7 +1,11 @@
 #include "gpu.h"
 #import <Metal/Metal.h>
 #include <cstdio>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <mutex>
+#include <thread>
 
 namespace gpu {
 
@@ -26,8 +30,46 @@ static id<MTLCommandQueue> queue() {
 static void * keep(id object) { return (void *) CFBridgingRetain(object); }
 template <typename T> static T as(void * p) { return (__bridge T) p; }
 
+static std::vector<id<MTLBuffer>> & buffers() { static auto & all = *new std::vector<id<MTLBuffer>>; return all; }
+
+void hold(double seconds) {
+    using Clock = std::chrono::steady_clock;
+    struct Holder {
+        std::mutex lock;
+        std::condition_variable changed;
+        Clock::time_point until;
+    };
+    static Holder & h = *new Holder;             // never destroyed: the thread below runs until the program ends
+    static std::once_flag once;
+    {
+        std::lock_guard l(h.lock);
+        h.until = Clock::now() + std::chrono::milliseconds(long(seconds * 1000));
+    }
+    if (@available(macOS 15, *)) std::call_once(once, [] {
+        id<MTLResidencySet> set = [device() newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+        if (!set) return;                        // only slower without it
+        for (id<MTLBuffer> b : buffers()) [set addAllocation:b];
+        [set commit];
+        std::thread([set] {
+            std::unique_lock l(h.lock);
+            while (true) {
+                h.changed.wait(l, [] { return Clock::now() < h.until; });
+                while (Clock::now() < h.until) {             // one request is not enough: macOS forgets it after a few seconds
+                    l.unlock();
+                    @autoreleasepool { [set requestResidency]; }
+                    l.lock();
+                    h.changed.wait_until(l, std::min(h.until, Clock::now() + std::chrono::milliseconds(500)));
+                }
+                [set endResidency];
+            }
+        }).detach();
+    });
+    h.changed.notify_one();
+}
+
 static Buffer made(id<MTLBuffer> b, size_t size) {
     need(b != nil, "cannot create a buffer");
+    buffers().push_back(b);
     return {keep(b), (char *) b.contents, size};
 }
 
